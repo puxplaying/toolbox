@@ -7,9 +7,8 @@ NC='\e[0m' # No color
 BG='\e[7m' # Highlighting Background color
 TC='\e[1m' # Highlighting Text color
 
-browser='elinks'
-printers=$(lpstat -p -d | awk '/printer/ {print $2}')
-enabled_printers=$(lpstat -p -d | awk '/enabled/ {print $2}')
+browser=''
+printers=''
 STATUSVAR=1
 
 # =======================
@@ -19,14 +18,13 @@ ERRORMSG="$RED Wrong option $NC"
 TRYAGAINMSG=" Please try again..."
 #
 CONTINMSG="$RED To return press ENTER $NC"
-XSANEINSTMSG="Xsane is not installed and pacman seems to be in use"
+XSANEINSTMSG="No scanner interface is installed and pacman seems to be in use"
+NEEDSANEMSG="A scanner needs the sane backend. Installing simple-scan with sane."
 SELECTDEFAULTPRINTERMSG="Select new default printer"
 DEFAULTPRINTERSETMSG="The new default printer has been set"
 SELECTFILESFORPRINTMSG="Select the files to print (use TAB to mark files for printing)"
 SELECTPRINTERTOUSEMSG="Select the printer to use"
-SELECTFILESFORPRINTINGMSG="Select the files to print (use TAB to mark files for printing)"
 PRINTINGMSG="Printing now"
-SEARCHINGSCANNERSMSG="Searching for scanners... Select one"
 SELECTDEFAULTSCANNERMSG="Searching for scanners... Select new default"
 IMGFILETYPECHOOSEMSG="Which filetype should be used? "
 NAMEFORSCANNEDFILEMSG="What name shall be given to the scanned file?"
@@ -35,6 +33,93 @@ NAMEFORSCANNEDFILEMSG="What name shall be given to the scanned file?"
 # Pacman installation
 INSTALLPKGS="sudo pacman -Syu"
 
+# CUPS is an optional dependency
+function require_cups() {
+	if [ -x "$(command -v lpstat)" ]; then
+		return 0
+	fi
+	echo "CUPS is not installed. Install it with: sudo pacman -Syu cups"
+	return 1
+}
+
+# Scanning needs sane, not CUPS
+function require_scanner() {
+	if [ -x "$(command -v scanimage)" ]; then
+		return 0
+	fi
+	echo "The scanner tools are not installed. They come from sane: sudo pacman -Syu sane"
+	return 1
+}
+
+# `lpstat -o` is the only rc that separates a running scheduler from a stopped one
+function cups_scheduler_running() {
+	require_cups || return 1
+	lpstat -o >/dev/null 2>&1
+}
+
+# Read the queue list. rc 0 means the scheduler answered
+function read_cups_queues() { # sets printers and cups_list
+	require_cups || return 1
+	if ! cups_scheduler_running; then
+		echo "CUPS is installed but its scheduler is not running, so nothing can be printed."
+		echo "Start it with: sudo systemctl start cups"
+		return 1
+	fi
+	# Only lines starting with `printer <name>` are queues
+	cups_list=$(lpstat -p -d 2>/dev/null)
+	printers=$(printf '%s\n' "$cups_list" | awk '/^printer / {print $2}')
+	return 0
+}
+
+# Does the entry have a queue to work with?
+function require_printer_queue() {
+	read_cups_queues || return 1
+	if [ -z "$printers" ]; then
+		echo "No printer queue is configured here. Add one in the CUPS web interface (entry 1)."
+		return 1
+	fi
+	return 0
+}
+
+# A scanned file name goes into a redirect, so slashes and a leading dash are refused
+function valid_scan_name() {
+	case "$1" in
+	"" | -* | */*)
+		echo "Not a usable file name: '$1'. No slash, no leading dash."
+		return 1
+		;;
+	esac
+	return 0
+}
+
+# Drop an ENTER left in the input buffer by a menu key
+function drain_enter() {
+	local _rest
+	read -r -n 1 -t 0.2 _rest || true
+}
+
+# Ask the name as a whole line; an empty answer is asked again
+function ask_scan_name() { # -> sets filename
+	local empty=0
+	while true; do
+		echo "$NAMEFORSCANNEDFILEMSG"
+		if ! read -r filename; then
+			# A last line without a trailing newline still carries the answer
+			[ -n "$filename" ] && return 0
+			filename=""
+			return 1
+		fi
+		if [ -n "$filename" ]; then
+			return 0
+		fi
+		echo "No name given yet."
+		if ! [ -t 0 ]; then
+			empty=$((empty + 1))
+			[ "$empty" -lt 3 ] || return 1
+		fi
+	done
+}
+
 function pressanykeyrequest() {
 	echo -e "$CONTINMSG"
 	read -r
@@ -42,29 +127,68 @@ function pressanykeyrequest() {
 }
 
 function scanner_interface() {
-	if [ -e /usr/bin/xsane ]; then
+	if [ -x "$(command -v xsane)" ]; then
 		xsane
+		STATUSVAR=$?
+	elif [ -x "$(command -v simple-scan)" ]; then
+		simple-scan
 		STATUSVAR=$?
 	else
 		if [ -e /var/lib/pacman/db.lck ]; then
 			echo "$XSANEINSTMSG"
-			STATUSVAR=$?
+			STATUSVAR=1
 		else
-			$INSTALLPKGS xsane && xsane
+			echo "$NEEDSANEMSG"
+			$INSTALLPKGS sane simple-scan && simple-scan
 			STATUSVAR=$?
 		fi
 	fi
 	return $STATUSVAR
 }
 
+function detect_browser() {
+	for b in elinks links w3m lynx; do
+		if [ -x "$(command -v $b)" ]; then
+			echo "$b"
+			return 0
+		fi
+	done
+	echo ""
+	return 1
+}
+
 function webinterface() {
+	# The web interface needs a running scheduler, not only the lpstat command
+	read_cups_queues || {
+		STATUSVAR=1
+		return $STATUSVAR
+	}
+	browser=$(detect_browser)
+	if [ -z "$browser" ]; then
+		if [ -e /var/lib/pacman/db.lck ]; then
+			echo "No cli browser installed and Pacman seems to be in use"
+			return 1
+		fi
+		echo "Installing links to open the CUPS web interface"
+		browser="links"
+		$INSTALLPKGS links || return 1
+	fi
 	$browser http://localhost:631
 	STATUSVAR=$?
 	return $STATUSVAR
 }
 
 function set_default_printer() {
-	lpoptions -d $(echo $printers | fzf -e --reverse --prompt="$SELECTDEFAULTPRINTERMSG >")
+	require_printer_queue || {
+		STATUSVAR=1
+		return $STATUSVAR
+	}
+	pick=$(printf '%s\n' "$printers" | fzf -e --reverse --prompt="$SELECTDEFAULTPRINTERMSG >")
+	if [ -z "$pick" ]; then
+		STATUSVAR=1
+		return $STATUSVAR
+	fi
+	lpoptions -d "$pick"
 	STATUSVAR=$?
 	if [ $STATUSVAR -eq 0 ]; then
 		echo ""
@@ -75,9 +199,37 @@ function set_default_printer() {
 }
 
 function print_file() {
-	grep -q "Default" ~/.cups/lpoptions &&
-		lpr $(fzf -m --reverse --prompt=" $SELECTFILESFORPRINTMSG >") ||
-		lpr -P $(echo $printers | fzf -e --reverse --prompt="$SELECTPRINTERTOUSEMSG >") $(fzf -m --reverse --prompt="$SELECTFILESFORPRINTINGMSG >")
+	require_printer_queue || {
+		STATUSVAR=1
+		return $STATUSVAR
+	}
+	# One argument per file, no word splitting
+	files=()
+	while read -r f; do
+		[ -n "$f" ] && files+=("$f")
+	done < <(fzf -m --reverse --prompt=" $SELECTFILESFORPRINTMSG >")
+	if [ ${#files[@]} -eq 0 ]; then
+		STATUSVAR=1
+		return $STATUSVAR
+	fi
+	# A path starting with a dash is an option for lpr, so it goes over as ./<path>
+	args=()
+	for f in "${files[@]}"; do
+		case "$f" in
+		-*) args+=("./$f") ;;
+		*) args+=("$f") ;;
+		esac
+	done
+	if [ -e "$HOME/.cups/lpoptions" ] && grep -q "Default" "$HOME/.cups/lpoptions"; then
+		lpr "${args[@]}"
+	else
+		printer=$(printf '%s\n' "$printers" | fzf -e --reverse --prompt="$SELECTPRINTERTOUSEMSG >")
+		if [ -z "$printer" ]; then
+			STATUSVAR=1
+			return $STATUSVAR
+		fi
+		lpr -P "$printer" "${args[@]}"
+	fi
 	STATUSVAR=$?
 	if [ $STATUSVAR -eq 0 ]; then
 		echo ""
@@ -88,70 +240,31 @@ function print_file() {
 	return $STATUSVAR
 }
 
-function select_scanner() {
-	scanimage -L 2>/dev/null | fzf -e --reverse --prompt="$SEARCHINGSCANNERSMSG >" | awk '{print substr($2, 2, length($2) - 2)}'
-	STATUSVAR=$?
-	return $STATUSVAR
-}
-
-function set_default_scanner() {
-	default_scanner=$(scanimage -L 2>/dev/null |
-		fzf -e --reverse --prompt="$SELECTDEFAULTSCANNERMSG >" |
-		awk '{print $2} {print substr($2, 2, length($2) - 2)}')
-	STATUSVAR=$?
-	if [ $STATUSVAR -eq 0 ] && [ "$default_scanner" != "" ]; then
-		echo "export SANE_DEFAULT_DEVICE=$default_scanner" >>$HOME/.profile
-		SANE_DEFAULT_DEVICE="$default_scanner"
-	fi
-	return $STATUSVAR
-}
-
-function select_filetype() {
-	PS3="$IMGFILETYPECHOOSEMSG"
-	# Gather the results in an array.
-	filetypes=("pnm" "tiff" "png" "jpeg")
-
-	select pick in "${filetypes[@]}"; do
-		case $pick in
-		*)
-			echo $pick
-			break
-			;;
-		esac
-	done
-}
-
-function scan() {
-	echo "$NAMEFORSCANNEDFILEMSG"
-	read filename
-	# check file name function needs
-	if [ "$filename" != "" ]; then
-		eval filetype=$(select_filetype)
-		if [ "$filetype" != "" ]; then
-			scanner=$(select_scanner)
-			if [ "$scanner" != "" ]; then
-				scanimage -p -d $scanner --format=$filetype >$filename.$filetype
-				STATUSVAR=$?
-			else
-				STATUSVAR=1
-			fi
-		else
-			STATUSVAR=1
-		fi
-	else
-		STATUSVAR=1
-	fi
-	return $STATUSVAR
-}
-
+# Scans into a name the user typed, with the sane default device
 function default_scan() {
-	echo "$NAMEFORSCANNEDFILEMSG"
-	read filename
-	# check file name function needs
-	if [ "$filename" != "" ]; then
-		eval filetype=$(select_filetype)
+	require_scanner || {
+		STATUSVAR=1
+		return $STATUSVAR
+	}
+	if ! ask_scan_name; then
+		STATUSVAR=1
+		return $STATUSVAR
+	fi
+	if valid_scan_name "$filename"; then
+		filetype=$(select_filetype)
 		if [ "$filetype" != "" ]; then
-			scanimage -p --format=$filetype >$filename.$filetype
+			# The extension is added here, so a name that already carries one is kept
+			case "$filename" in
+			*.$filetype) target="$filename" ;;
+			*) target="$filename.$filetype" ;;
+			esac
+			# The scan goes into a redirect, which truncates first
+			if [ -e "$target" ]; then
+				echo "$target already exists. Choose another name, or delete it first."
+				STATUSVAR=1
+				return $STATUSVAR
+			fi
+			scanimage -p --format="$filetype" >"$target"
 			STATUSVAR=$?
 		else
 			STATUSVAR=1
@@ -160,6 +273,67 @@ function default_scan() {
 		STATUSVAR=1
 	fi
 	return $STATUSVAR
+}
+
+# The device line is written into ~/.profile once
+function set_default_scanner() {
+	require_scanner || {
+		STATUSVAR=1
+		return $STATUSVAR
+	}
+	default_scanner=$(scanimage -L 2>/dev/null |
+		fzf -e --reverse --prompt="$SELECTDEFAULTSCANNERMSG >" |
+		awk '{print $2}' | sed -e "s/^'//" -e "s/'$//")
+	# fzf can end with nothing: that is a cancel, not a success
+	if [ -z "$default_scanner" ] ||
+		[ "$(printf '%s\n' "$default_scanner" | wc -l)" -ne 1 ]; then
+		STATUSVAR=1
+		return $STATUSVAR
+	fi
+	case "$default_scanner" in
+	*"|"* | *"&"* | *"\""* | *"\\"*)
+		# The value goes into an export line, so |, &, a quote and a backslash are refused
+		echo "Not a usable device name: $default_scanner"
+		STATUSVAR=1
+		return $STATUSVAR
+		;;
+	esac
+	if grep -q '^export SANE_DEFAULT_DEVICE=' "$HOME/.profile" 2>/dev/null; then
+		cp "$HOME/.profile" "$HOME/.profile.bak" || {
+			echo "The backup of $HOME/.profile failed, nothing was changed."
+			STATUSVAR=1
+			return 1
+		}
+		sed -i "s|^export SANE_DEFAULT_DEVICE=.*|export SANE_DEFAULT_DEVICE=\"$default_scanner\"|" "$HOME/.profile"
+	else
+		printf 'export SANE_DEFAULT_DEVICE="%s"\n' "$default_scanner" >>"$HOME/.profile"
+	fi
+	STATUSVAR=$?
+	# Exported, so this run already uses the new device
+	export SANE_DEFAULT_DEVICE="$default_scanner"
+	return $STATUSVAR
+}
+
+function select_filetype() {
+	PS3="$IMGFILETYPECHOOSEMSG"
+	# Gather the results in an array. "cancel" is needed here
+	filetypes=("pnm" "tiff" "png" "jpeg" "cancel")
+
+	select pick in "${filetypes[@]}"; do
+		case $pick in
+		cancel)
+			echo ""
+			break
+			;;
+		"")
+			continue
+			;;
+		*)
+			echo "$pick"
+			break
+			;;
+		esac
+	done
 }
 
 function main() {
@@ -193,7 +367,18 @@ function main() {
 		echo -e "  Enter marked number             -    $BG 0 $NC $E0 "
 
 		# save entered number/letter in variable "choice"
-		read -r -n 1 -e choice
+		read -r -n 1 -e choice || exit 0
+		[ -n "$choice" ] && drain_enter
+		if [ -z "$choice" ]; then
+			# An empty answer is ENTER: redraw the menu
+			if [ -t 0 ]; then
+				continue
+			fi
+			EMPTY_RUNS=$((${EMPTY_RUNS:-0} + 1))
+			[ "$EMPTY_RUNS" -lt 3 ] || exit 0
+			continue
+		fi
+		EMPTY_RUNS=0
 
 		# test, whether "choice" fits any of the following numbers or letters
 		case "$choice" in
@@ -220,7 +405,7 @@ function main() {
 			;;
 		3)
 			echo
-			set_scanner
+			set_default_printer
 			STATUSVAR=$?
 			if [ $STATUSVAR -eq 0 ]; then
 				pressanykeyrequest
@@ -230,7 +415,7 @@ function main() {
 			;;
 		4)
 			echo
-			lpstat -p -d
+			read_cups_queues && printf '%s\n' "$cups_list"
 			STATUSVAR=$?
 			if [ $STATUSVAR -eq 0 ]; then
 				pressanykeyrequest
@@ -250,7 +435,7 @@ function main() {
 			;;
 		6)
 			echo
-			scanner_inerface
+			scanner_interface
 			STATUSVAR=$?
 			if [ $STATUSVAR -eq 0 ]; then
 				pressanykeyrequest
@@ -260,7 +445,7 @@ function main() {
 			;;
 		7)
 			echo
-			scanimage -L 2>/dev/null
+			require_scanner && scanimage -L 2>/dev/null
 			STATUSVAR=$?
 			if [ $STATUSVAR -eq 0 ]; then
 				pressanykeyrequest

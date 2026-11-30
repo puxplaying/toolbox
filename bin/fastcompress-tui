@@ -4,12 +4,14 @@
 function main() {
 
     # Messages Main UI
+    compress_tool=""
     BACKTITLE="Press SPACE For Auto Completion / ESC To Quit"
     TITEL1="Select Source File Or Folder For $compression Compression"
-    TITEL2="Select Destiantion And Name"
+    TITEL2="Select Destination And Name"
     MSGBOX1="Compression With $compression Was Successful!"
     MSGBOX2="Compression With $compression Failed!"
     MSGBOX3="Please Install $compression First!"
+    MSGEXIST="Target file exists. Choose another name."
 
     # Dialog UI - Source folder or file selection which will be saved inside the "$source_dir" variable
     source_dir=$(dialog --begin 2 30 --backtitle "$BACKTITLE" \
@@ -27,18 +29,38 @@ function main() {
 
     # Dialog UI - 7z PASSWD + No List + No Compression
     if [ "$compression" == "7z" ]; then
-        if [ -x "$(command -v 7za)" ]; then # If 7z is installed
+        if [ -x "$(command -v 7z)" ]; then # 7zip provides "7z"
+            compress_tool=7z
+        elif [ -x "$(command -v 7za)" ]; then # older p7zip split
+            compress_tool=7za
+        fi
+        if [ -n "$compress_tool" ]; then # If 7z is installed
             printf '\33[H\33[2J'
-            if time 7za u -m0=Copy -mhe -p "$destination_dir".7z "$source_dir"; then # Start and time the compression
+            echo "Password for the encrypted archive (empty = no encryption):"
+            pw=""
+            read -s -r pw || pw=""
+            echo ""
+            opts=(u -m0=Copy)
+            if [ -n "$pw" ]; then
+                # -p has to carry the value, a bare -p makes 7z ask on its own
+                opts+=(-mhe "-p$pw")
+            fi
+            # 7z updates an existing archive, so an existing target is refused
+            target="$destination_dir.7z"
+            if [ -e "$target" ]; then
+                dialog --msgbox "$MSGEXIST" 6 45
+                exit 1
+            fi
+            if time "$compress_tool" "${opts[@]}" "$target" "$source_dir"; then # Start and time the compression
                 dialog --msgbox "$MSGBOX1" 6 45                                      # Display success message
                 exit
             else
                 echo ""
-                dialog --msgbox "$MSGBOX2" 6 45 # Dispaly error message if compression failed
+                dialog --msgbox "$MSGBOX2" 6 45                                      # Display error message if compression failed
                 exit 1
             fi
         else
-            dialog --msgbox "$MSGBOX3" 6 45 # Display info to install missing compression tool
+            dialog --msgbox "$MSGBOX3" 6 45                                          # Display info to install missing compression tool
             exit 2
         fi
     fi
@@ -47,17 +69,22 @@ function main() {
     if [ "$compression" == "tar" ]; then
         if [ -x "$(command -v tar)" ]; then
             printf '\33[H\33[2J'
-            if compr=$(tar -c "$source_dir" | pv -s $(($(du -sk "$source_dir" | awk '{print $1}') * 1024)) >"$destination_dir".tar); then
-                time $compr                     # Start and time the compression
+            # The redirect truncates before tar runs, so an existing target is refused
+            target="$destination_dir.tar"
+            if [ -e "$target" ]; then
+                dialog --msgbox "$MSGEXIST" 6 45
+                exit 1
+            fi
+            if time tar -c "$source_dir" | pv -s "$(($(du -sk "$source_dir" | awk '{print $1}') * 1024))" >"$target"; then
                 dialog --msgbox "$MSGBOX1" 6 45 # Display success message
                 exit
             else
                 echo ""
-                dialog --msgbox "$MSGBOX2" 6 45 # Dispaly error message if compression failed
+                dialog --msgbox "$MSGBOX2" 6 45 # Display error message if compression failed
                 exit 1
             fi
         else
-            dialog --msgbox "$MSGBOX3" 6 45 # Display info to install missing compression tool
+            dialog --msgbox "$MSGBOX3" 6 45     # Display info to install missing compression tool
             exit 2
         fi
     fi
@@ -66,16 +93,22 @@ function main() {
     if [ "$compression" == "zstd" ]; then
         if [ -x "$(command -v zstd)" ]; then
             printf '\33[H\33[2J'
-            if time tar --zstd -vcf "$destination_dir".tar.zst "$source_dir"; then # Start and time the compression
+            # -f replaces an existing archive, so an existing target is refused
+            target="$destination_dir.tar.zst"
+            if [ -e "$target" ]; then
+                dialog --msgbox "$MSGEXIST" 6 45
+                exit 1
+            fi
+            if time tar --zstd -vcf "$target" "$source_dir"; then # Start and time the compression
                 dialog --msgbox "$MSGBOX1" 6 45                                    # Display success message
                 exit
             else
                 echo ""
-                dialog --msgbox "$MSGBOX2" 6 45 # Dispaly error message if compression failed
+                dialog --msgbox "$MSGBOX2" 6 45                                    # Display error message if compression failed
                 exit 1
             fi
         else
-            dialog --msgbox "$MSGBOX3" 6 45 # Display info to install missing compression tool
+            dialog --msgbox "$MSGBOX3" 6 45                                        # Display info to install missing compression tool
             exit 2
         fi
     fi
@@ -123,3 +156,4 @@ function selectmenu() {
 }
 
 selectmenu
+

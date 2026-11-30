@@ -3,7 +3,6 @@
 # =======================
 # Local vars
 DISABLEPACUI=0
-DISABLEMHWD=0
 
 # =======================
 # Define Colors
@@ -35,6 +34,9 @@ PACUIFAILEDINSTMSG="Failed to install PacUI"
 # inxi
 INSTALLINGINXIMSG="Installing inxi to display system information"
 INXINOTINSTMSG="inxi is not installed and Pacman seems to be in use"
+# translate-shell
+INSTALLINGTRANSMSG="Installing translate-shell for the CLI translator"
+TRANSNOTINSTMSG="translate-shell is not installed and Pacman seems to be in use"
 # cpupower
 INSTALLINGCPUPOWERMSG="Installing cpupower to display frequency-info"
 CPUPOWERNOTINSTMSG="cpupower is not installed and Pacman seems to be in use"
@@ -45,6 +47,12 @@ CMUSNOTINSTMSG="cmus is not installed and Pacman seems to be in use"
 # =======================
 # Pacman installation
 INSTALLPKGS="sudo pacman -Syu"
+
+# Drop an ENTER left in the input buffer by a menu key
+function drain_enter() {
+    local _rest
+    read -r -n 1 -t 0.2 _rest || true
+}
 
 # =======================
 # Main Menu functions
@@ -59,7 +67,6 @@ function package_manager_ui() {
         else
             if $INSTALLPKGS pacui && pacui; then # Else install package and run it
                 DISABLEPACUI=0
-                echo "installed" &>/dev/null
             else
                 echo -e " \e[41m Installation failed, do you want to download PacUI from source? [Y|n] \e[0m"
                 read -r -n 1 -e answer # save user input in "answer" variable (only accept 1 character as input)
@@ -67,13 +74,33 @@ function package_manager_ui() {
                 case ${answer:-n} in # if ENTER is pressed, the variable "answer" is empty. if "answer" is empty, its default value is "no".
                 y | Y)               # do this, if "answer" is y or Y.
 
-                    PACUISOURCE=https://raw.githubusercontent.com/excalibur1234/pacui/master/pacui
-                    PACUITMPDIR=/tmp/toolbox
-                    PACUIDOWNLOAD=$(mkdir -p "$PACUITMPDIR" && wget -O "$PACUITMPDIR/pacui" "$PACUISOURCE" && chmod +x "$PACUITMPDIR/pacui")
-
-                    if $PACUIDOWNLOAD && sh "$PACUITMPDIR/pacui"; then
-                        DISABLEPACUI=3
-                        PACUIFROMSOURCE=1
+                    # pacui lives on Codeberg, the GitHub repo is archived
+                    PACUISOURCE=https://codeberg.org/excalibur1234/pacui/raw/branch/master/pacui
+                    # A private directory for the download
+                    PACUITMPDIR=$(mktemp -d "${TMPDIR:-/tmp}/toolbox-pacui.XXXXXX")
+                    if [ ! -d "$PACUITMPDIR" ]; then
+                        echo "$PACUIFAILEDINSTMSG"
+                        DISABLEPACUI=2
+                        PACUIFAILEDINSTALL=1
+                        return
+                    fi
+                    # The download is bounded, wget appends its retries to the -O target
+                    if wget -q --tries=2 --timeout=20 -O "$PACUITMPDIR/pacui" "$PACUISOURCE" && [ -s "$PACUITMPDIR/pacui" ] && bash -n "$PACUITMPDIR/pacui" && chmod +x "$PACUITMPDIR/pacui"; then
+                        if bash "$PACUITMPDIR/pacui"; then
+                            DISABLEPACUI=3
+                            PACUIFROMSOURCE=1
+                        else
+                            # A failed run removes its directory
+                            echo "$PACUIFAILEDINSTMSG"
+                            DISABLEPACUI=2
+                            PACUIFAILEDINSTALL=1
+                            rm -rf "$PACUITMPDIR"
+                        fi
+                    else
+                        rm -rf "$PACUITMPDIR"
+                        echo "$PACUIFAILEDINSTMSG"
+                        DISABLEPACUI=2
+                        PACUIFAILEDINSTALL=1
                     fi
                     ;;
                 *) # do this in all other cases
@@ -127,14 +154,18 @@ function cli_browser() {
 
 # File Search
 function file_finder() {
+    # The pick is read first, an empty selection runs nothing
+    local chosen
+    chosen=$(find -type f | fzf -e --reverse --prompt="Enter string > " --header="ESC to quit. ")
+    [ -n "$chosen" ] || return 0
     if [ -x "$(command -v rifle)" ]; then
-        rifle "$(find -type f | fzf -e --reverse --prompt="Enter string > " --header="ESC to quit. ")"
+        rifle "$chosen"
     else
         echo "$INSTALLINGRNG1MSG"
         if [ -e /var/lib/pacman/db.lck ]; then
             echo "$RIFLENOTINSTMSG"
         else
-            $INSTALLPKGS ranger && rifle "$(find -type f | fzf -e --reverse --prompt="Enter string > " --header="ESC to quit. ")"
+            $INSTALLPKGS ranger && rifle "$chosen"
         fi
     fi
 }
@@ -157,16 +188,32 @@ function taskmanager() {
 function sysinfo() {
     if [ -x "$(command -v inxi)" ]; then
         cd "$HOME" || exit
-        sudo inxi -v8 | tee "$HOME/.inxi.txt" &>/dev/null
+        # A private scratch file, so no file the user owns is replaced and removed
+        INXIF=$(mktemp "${TMPDIR:-/tmp}/toolbox-inxi.XXXXXX") || return 1
+        sudo inxi -v8 | tee "$INXIF" >/dev/null
         printf '\33[H\33[2J'
-        fzf <"$HOME/.inxi.txt" -i --multi --reverse --info=inline --prompt="Enter string > " --header="TAB key to (un)select. ENTER to view selection. ESC to quit. " --no-unicode
-        rm -rf "$HOME/.inxi.txt"
+        fzf <"$INXIF" -i --multi --reverse --info=inline --prompt="Enter string > " --header="TAB key to (un)select. ENTER to view selection. ESC to quit. " --no-unicode
+        rm -f "$INXIF"
     else
         echo "$INSTALLINGINXIMSG"
         if [ -e /var/lib/pacman/db.lck ]; then
             echo "$INXINOTINSTMSG"
         else
             $INSTALLPKGS inxi && inxi -v8 | fzf -i --multi --reverse --info=inline --prompt="Enter string > " --header="TAB key to (un)select. ENTER to view selection. ESC to quit. " --no-unicode
+        fi
+    fi
+}
+
+# CLI Translator (translate-shell)
+function translator() {
+    if [ -x "$(command -v trans)" ]; then
+        trans -shell
+    else
+        echo "$INSTALLINGTRANSMSG"
+        if [ -e /var/lib/pacman/db.lck ]; then
+            echo "$TRANSNOTINSTMSG"
+        else
+            $INSTALLPKGS translate-shell && trans -shell
         fi
     fi
 }
@@ -212,19 +259,28 @@ function music() {
 function isitup() {
     echo -e "Please type in the URL and press ENTER"
     echo -e "For example: \e[7mforum.manjaro.org\e[0m"
-    read -p 'URL: ' uservar
+    read -r -p 'URL: ' uservar
+    # ping wants a host, not a URL
+    host=${uservar#*://}
+    host=${host%%/*}
+    host=${host%%:*}
     echo ""
-    if ping -c1 -W1 "$uservar" &>/dev/null; then
-        echo -e " Yay\e[1m $uservar \e[0mis up!"
+    if [ -z "$host" ]; then
+        echo -e " No host name in that input, so nothing was checked."
+        echo ""
+        return
+    fi
+    if ping -c1 -W1 "$host" &>/dev/null; then
+        echo -e " Yay\e[1m $host \e[0mis up!"
     else
-        echo -e " Oh no\e[1m $uservar \e[0mseems to be down!"
+        echo -e " Oh no\e[1m $host \e[0mseems to be down!"
     fi
     echo ""
 }
 
 # Random Funny Message
 function randArrayElement() {
-    arr=(" $RED Nice $BG Try $NC" " $RED Nope! $NC" " $RED Challange $BG Accepted $NC" " $RED Ha $BG Ha! $NC" " $RED You $BG Funny $NC" " $RED Really? $NC" " $RED I Love $BG FOSS $NC" " $RED You're the $BG Boss $NC" "$BG$TC T $NC$BG$TC O $NC$BG$TC O $NC$BG$TC L $NC $BG B $NC $BG O $NC $BG X $NC")
+    arr=(" $RED Nice $BG Try $NC" " $RED Nope! $NC" " $RED Challenge $BG Accepted $NC" " $RED Ha $BG Ha! $NC" " $RED You $BG Funny $NC" " $RED Really? $NC" " $RED I Love $BG FOSS $NC" " $RED You're the $BG Boss $NC" "$BG$TC T $NC$BG$TC O $NC$BG$TC O $NC$BG$TC L $NC $BG B $NC $BG O $NC $BG X $NC")
     echo -e "${arr["$((RANDOM % ${#arr[@]}))"]}"
 }
 
@@ -266,28 +322,22 @@ function main() {
             fi
         fi
 
-        # Check if "mhwd" is installed for a different text
-        if ! [ -x "$(command -v mhwd)" ]; then
-            DISABLEMHWD=1
-        fi
-
         echo
         echo -e "                      $BG$TC T $NC$BG$TC O $NC$BG$TC O $NC$BG$TC L $NC $BG B $NC $BG O $NC $BG X $NC"
         echo -e " $TC+----------------------------------------------------------------+$NC"
         #echo -e " $TC|$NC    $BG 1 $NC $E1      $TC|$NC    $BG 2 $NC $E2     $TC|$NC"
         [[ "$DISABLEPACUI" == "0" ]] && echo -e " $TC|$NC    $BG 1 $NC $E1      $TC|$NC    $BG 2 $NC $E2     $TC|$NC"
         [[ "$DISABLEPACUI" == "1" ]] && echo -e " $TC|$NC    $BG 1 $NC [PacUI] (Not Installed) $TC|$NC    $BG 2 $NC $E2     $TC|$NC"
-        [[ "$DISABLEPACUI" == "2" ]] && echo -e " $TC|$NC    $BG$TC T $NC$BG$TC O $NC$BG$TC O $NC$BG$TC L $NC $BG B $NC $BG O $NC $BG X $NC    $TC|$NC    $BG 2 $NC $E2     $TC|$NC"
+        [[ "$DISABLEPACUI" == "2" ]] && echo -e " $TC|$NC    $BG 1 $NC [PacUI] (Install Failed) $TC|$NC    $BG 2 $NC $E2     $TC|$NC"
         [[ "$DISABLEPACUI" == "3" ]] && echo -e " $TC|$NC    $BG 1 $NC $E1      $TC|$NC    $BG 2 $NC $E2     $TC|$NC"
         echo -e " $TC|$NC--------------------------------$TC|$NC-------------------------------$TC|$NC"
-        [[ "$DISABLEMHWD" == "0" ]] && echo -e " $TC|$NC    $BG 3 $NC $E3      $TC|$NC    $BG 4 $NC $E4      $TC|$NC"
-        [[ "$DISABLEMHWD" == "1" ]] && echo -e " $TC|$NC    $BG 3 $NC [mhwd] (Not Installed)  $TC|$NC    $BG 4 $NC $E4      $TC|$NC"
+        echo -e " $TC|$NC    $BG 3 $NC $E3      $TC|$NC    $BG 4 $NC $E4      $TC|$NC"
         echo -e " $TC|$NC--------------------------------$TC|$NC-------------------------------$TC|$NC"
         echo -e " $TC|$NC    $BG 5 $NC $E5            $TC|$NC    $BG 6 $NC $E6            $TC|$NC"
         echo -e " $TC|$NC--------------------------------$TC|$NC-------------------------------$TC|$NC"
         echo -e " $TC|$NC    $BG 7 $NC $E7 $NC  $TC|$NC    $BG 8 $NC $E8         $TC|$NC"
         echo -e " $TC|$NC--------------------------------$TC|$NC-------------------------------$TC|$NC"
-        echo -e " $TC|$NC    $BG 9 $NC $E9 $TC            |$NC    $BG T $NC $E10           $TC|$NC"
+        echo -e " $TC|$NC    $BG 9 $NC $E9 $TC            $TC|$NC    $BG T $NC $E10           $TC|$NC"
         echo -e " $TC|$NC--------------------------------$TC|$NC-------------------------------$TC|$NC"
         echo -e " $TC|$NC    $BG C $NC $E11      $TC|$NC    $BG D $NC $E12       $TC|$NC"
         echo -e " $TC|$NC--------------------------------$TC|$NC-------------------------------$TC|$NC"
@@ -297,15 +347,34 @@ function main() {
         echo -e "  Enter marked number or letter   -    $BG 0 $NC $E0 "
 
         # save entered number/letter in variable "choice"
-        read -r -n 1 -e choice
+        read -r -n 1 -e choice || exit 0
+        [ -n "$choice" ] && drain_enter
+        if [ -z "$choice" ]; then
+            # An empty answer is ENTER: redraw the menu
+            if [ -t 0 ]; then
+                continue
+            fi
+            EMPTY_RUNS=$((${EMPTY_RUNS:-0} + 1))
+            [ "$EMPTY_RUNS" -lt 3 ] || exit 0
+            continue
+        fi
+        EMPTY_RUNS=0
 
         # test, whether "choice" fits any of the following numbers or letters
         case "$choice" in
 
         1 | P | p)
-            [[ "$DISABLEPACUI" == "0" ]] && package_manager_ui
-            [[ "$DISABLEPACUI" == "1" ]] && package_manager_ui
-            [[ "$DISABLEPACUI" == "3" ]] && sh "$PACUITMPDIR/pacui"
+            # A real if: an && line exits 1 when the test fails
+            if [[ "$DISABLEPACUI" == "3" ]]; then
+                if [ -f "$PACUITMPDIR/pacui" ]; then
+                    bash "$PACUITMPDIR/pacui"
+                else
+                    echo "The downloaded PacUI is gone. Press 1 again to get it."
+                    DISABLEPACUI=1
+                fi
+            else
+                package_manager_ui
+            fi
             ;;
         2 | I | i)
             printf '\33[H\33[2J'
@@ -316,7 +385,8 @@ function main() {
             read -r
             ;;
         3 | H | h)
-            [[ "$DISABLEMHWD" == "0" ]] && mhwd-tui
+            # mhwd-tui uses mhwd on Manjaro and archhw on Arch
+            mhwd-tui
             ;;
         4)
             system-menu
@@ -337,7 +407,7 @@ function main() {
             ;;
         8 | L | l)
             printf '\33[H\33[2J'
-            gawk -f <(curl -Ls git.io/translate) -- -shell
+            translator
             ;;
         9 | W | w)
             printf '\33[H\33[2J'
@@ -371,12 +441,12 @@ function main() {
             ;;
         +)
             printf '\33[H\33[2J'
-            randArrayElement "ARRAYISO[@]"
+            randArrayElement
             sleep 1
             ;;
         0 | Q | q)
             [[ "$PACUIFROMSOURCE" == "1" ]] && rm -rf "$PACUITMPDIR" &>/dev/null
-            printf '\33[H\33[2J' && exit
+            printf '\33[H\33[2J' && exit 0
             ;;
         *) # do this, if $choice variable contains anything else not offered above
             echo -e "$ERRORMSG"
@@ -390,3 +460,4 @@ function main() {
     # close while-loop
 }
 main
+

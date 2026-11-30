@@ -12,51 +12,88 @@ TC='\e[1m' # Highlighting Text color
 # Wrong Option
 ERRORMSG="$RED Wrong option $NC"
 TRYAGAINMSG=" Please try again..."
-#
-if [ "$(cat /proc/1/comm)" = "systemd" ]; then
-	systemctl status NetworkManager.service 2>/dev/null | grep -q " active " && netcommand="nmtui"
-	systemctl status Netctl.service 2>/dev/null | grep -q " active " && netcommand="sudo wifi-menu"
-	systemctl status systemd-networkd 2>/dev/null | grep -q " active " && netcommand="wpa_tui"
+netcommand=""
+NETMODE=""
+NOSYSTEMDMSG="This menu configures systemd units and this system does not run systemd."
+# BMENU_INIT_COMM names the init system the way /proc/1/comm does
+INIT_COMM=${BMENU_INIT_COMM:-$(cat /proc/1/comm 2>/dev/null)}
+if [ "$INIT_COMM" = "systemd" ]; then
+	# is-active answers by exit code, so no status text is parsed
+	systemctl is-active --quiet NetworkManager.service && netcommand="nmtui"
+	# A netctl profile runs as netctl@<profile>.service, not netctl.service
+	systemctl list-units --type=service --state=active --no-legend 2>/dev/null |
+		grep -qE 'netctl(-auto)?@' && netcommand="sudo wifi-menu"
+	if [ -z "$netcommand" ] && systemctl is-active --quiet systemd-networkd.service; then
+		# systemd-networkd has no terminal UI
+		NETMODE="networkd"
+	fi
 else
-	rc-status | grep -q "NetworkManager" && netcommand="nmtui"
-	rc-status | grep -q "Netctl" && netcommand="sudo wifi-menu"
+	# Without systemd there is no service state to read
+	NETMODE="noinit"
 fi
 
+# Drop an ENTER left in the input buffer by a menu key
+function drain_enter() {
+	local _rest
+	read -r -n 1 -t 0.2 _rest || true
+}
+
 function init_settings() {
-	if [ "$(cat /proc/1/comm)" = "systemd" ]; then
+	if [ "$INIT_COMM" = "systemd" ]; then
 		initmenu
 	else
-		initmenu-openrc
+		echo "$NOSYSTEMDMSG"
+		echo "initmenu manages systemd units; this system needs its own init commands."
 	fi
 }
 
 # Startmenu for releasecompare
 function releasecompare_startmenu() {
-	echo ""
-	echo -e "$TC This tool will compare the release package list of Manjaro, $NC"
-	echo -e "$TC or any Arch based distro to the local system. $NC"
-	echo ""
-	echo "  1) Compare only"
-	echo "  2) Installation Options"
-	echo "  0) Quit"
-	read -r -n 1 -e choice
-	case "$choice" in
-	1)
-		echo "you chose to compare only"
-		releasecompare
-		;;
-	2)
-		echo "you chose Installation Options"
-		releasecompare install
-		;;
-	0 | 3 | q | quit)
-		#
-		;;
-	*) # do this, if $choice variable contains anything else not offered above
-		echo -e "$ERRORMSG"
-		sleep 2
-		;;
-	esac
+	# The answer is read as a whole line
+	local empty=0
+	while true; do
+		printf '\33[H\33[2J'
+		echo ""
+		echo -e "$TC This tool will compare the release package list of Manjaro, $NC"
+		echo -e "$TC or any Arch based distro to the local system. $NC"
+		echo ""
+		echo "  1) Compare only"
+		echo "  2) Installation Options"
+		echo "  0) Quit"
+		# No input (EOF) ends the chooser
+		if ! read -r choice; then
+			# A last line without a trailing newline still carries the answer
+			[ -n "$choice" ] || return 1
+		fi
+		case "$choice" in
+		1)
+			echo "you chose to compare only"
+			releasecompare
+			return 0
+			;;
+		2)
+			echo "you chose Installation Options"
+			releasecompare install
+			return 0
+			;;
+		0 | q)
+			return 1
+			;;
+		"")
+			# An empty line carries no choice: ask again
+			if [ -t 0 ]; then
+				continue
+			fi
+			empty=$((empty + 1))
+			[ "$empty" -lt 3 ] || return 1
+			continue
+			;;
+		*) # do this, if $choice variable contains anything else not offered above
+			echo -e "$ERRORMSG"
+			sleep 1
+			;;
+		esac
+	done
 }
 
 function main() {
@@ -86,7 +123,18 @@ function main() {
 		echo -e "  Enter marked number or letter   -    $BG 0 $NC $E0 "
 
 		# save entered number/letter in variable "choice"
-		read -r -n 1 -e choice
+		read -r -n 1 -e choice || exit 0
+		[ -n "$choice" ] && drain_enter
+		if [ -z "$choice" ]; then
+			# An empty answer is ENTER: redraw the menu
+			if [ -t 0 ]; then
+				continue
+			fi
+			EMPTY_RUNS=$((${EMPTY_RUNS:-0} + 1))
+			[ "$EMPTY_RUNS" -lt 3 ] || exit 0
+			continue
+		fi
+		EMPTY_RUNS=0
 
 		# test, whether "choice" fits any of the following numbers or letters
 		case "$choice" in
@@ -98,7 +146,19 @@ function main() {
 			;;
 		2 | N | n)
 			echo
-			$netcommand
+			if [ -n "$netcommand" ]; then
+				$netcommand
+			elif [ "$NETMODE" == "networkd" ]; then
+				echo "This system uses systemd-networkd, which has no terminal UI."
+				echo "Edit the files in /etc/systemd/network/ and run: sudo systemctl restart systemd-networkd"
+				echo "For a terminal Wi-Fi UI use NetworkManager (nmtui) or netctl (wifi-menu)."
+			elif [ "$NETMODE" == "noinit" ]; then
+				echo "$NOSYSTEMDMSG"
+				echo "Start the tool for your network setup manually."
+			else
+				echo "No NetworkManager, netctl or systemd-networkd service is active."
+				echo "Start the tool for your network setup manually."
+			fi
 			echo ""
 			;;
 		3 | C | c)
@@ -113,12 +173,13 @@ function main() {
 			;;
 		5 | R | r)
 			printf '\33[H\33[2J'
-			releasecompare_startmenu
-			cd || exit
-			echo
-			echo -e " $RED Displaying Releasecompare. To return to System & Settings press ENTER $NC"
-			# wait for input, e.g. by pressing ENTER:
-			read -r
+			if releasecompare_startmenu; then
+				cd || exit
+				echo
+				echo -e " $RED Displaying Releasecompare. To return to System & Settings press ENTER $NC"
+				# wait for input, e.g. by pressing ENTER:
+				read -r
+			fi
 			;;
 		0 | Q | q)
 			printf '\33[H\33[2J' && exit
@@ -133,3 +194,4 @@ function main() {
 }
 
 main
+

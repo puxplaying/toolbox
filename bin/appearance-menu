@@ -12,7 +12,30 @@ MAXFONTSIZE=72
 STATUSVAR=1
 CANCELSTATUS=0
 SELECTEDITEM=""
-TEXTEDITOR=$EDITOR
+# EDITOR is only used when it points at a real command
+function resolve_editor() {
+	if [ -n "$EDITOR" ] && command -v "$EDITOR" >/dev/null 2>&1; then
+		echo "$EDITOR"
+		return 0
+	fi
+	for ed in nano vi vim; do
+		command -v "$ed" >/dev/null 2>&1 && { command -v "$ed"; return 0; }
+	done
+	return 1
+}
+TEXTEDITOR=$(resolve_editor)
+# Theme and icon roots, read only
+THEMES_DIR=${BMENU_THEMES_DIR:-/usr/share/themes}
+ICONS_DIR=${BMENU_ICONS_DIR:-/usr/share/icons}
+USINGEDITORMSG="No editor found. Install one with: sudo pacman -Syu nano"
+
+function run_editor() { # <file>, owned by the user
+	if [ -z "$TEXTEDITOR" ]; then
+		echo -e "$RED$USINGEDITORMSG${NC}"
+		return 1
+	fi
+	"$TEXTEDITOR" "$1"
+}
 
 # Service messages section
 # Wrong Option
@@ -45,8 +68,13 @@ CHOOSEFONTPROMPTMSG="Choose new font to use "
 SETSUFFIXMSG=" was set successfully"
 TOGGLEDARKTHEMEMSG="Done"
 
-if ! [ -f "$HOME/.gtkrc-2.0" ]; then
-	cat >$HOME/.gtkrc-2.0 <<EOL
+# The GTK files are created when a change is applied, not at startup
+function ensure_gtk_files() {
+	if ! [ -d "$HOME/.config/gtk-3.0" ]; then
+		mkdir -p "$HOME/.config/gtk-3.0"
+	fi
+	if ! [ -f "$HOME/.gtkrc-2.0" ]; then
+		cat >"$HOME/.gtkrc-2.0" <<EOL
 include "$HOME/.gtkrc-2.0.mine"
 gtk-theme-name="Adwaita"
 gtk-icon-theme-name="Adwaita"
@@ -64,12 +92,11 @@ gtk-xft-hinting=1
 gtk-xft-hintstyle="hintmedium"
 gtk-xft-rgba="none"
 EOL
-fi
+	fi
 
-if ! [ -f "$HOME/.config/gtk-3.0/settings.ini" ]; then
-	cat >$HOME/.config/gtk-3.0/settings.ini <<EOL
+	if ! [ -f "$HOME/.config/gtk-3.0/settings.ini" ]; then
+		cat >"$HOME/.config/gtk-3.0/settings.ini" <<EOL
 [Settings]
-gtk-application-prefer-dark-theme=1
 gtk-theme-name=Adwaita
 gtk-icon-theme-name=Adwaita
 gtk-font-name=DejaVu Sans 12
@@ -87,18 +114,26 @@ gtk-xft-hintstyle=hintmedium
 gtk-xft-rgba=none
 gtk-decoration-layout=:menu,appmenu,close
 EOL
-fi
+	fi
 
-if ! [ -f "$HOME/.icons/default/index.theme" ]; then
-	mkdir -r $HOME/.icons/default/
-	cat >$HOME/.icons/default/index.theme <<EOL
+	if ! [ -f "$HOME/.icons/default/index.theme" ]; then
+		mkdir -p "$HOME/.icons/default/"
+		cat >"$HOME/.icons/default/index.theme" <<EOL
 # This file is written by LXAppearance. Do not edit.
 [Icon Theme]
 Name=Default
 Comment=Default Cursor Theme
 Inherits=Adwaita
 EOL
-fi
+	fi
+	return 0
+}
+
+# Drop an ENTER left in the input buffer by a menu key
+function drain_enter() {
+	local _rest
+	read -r -n 1 -t 0.2 _rest || true
+}
 
 function pressanykeyrequest() {
 	echo -e "$CONTINMSG"
@@ -106,41 +141,86 @@ function pressanykeyrequest() {
 	STATUSVAR=1
 }
 
+# One line per theme name from a directory tree
+function collect_names() {
+	# The name comes from the path relative to the searched directory
+	local dir="$1" type="$2" pattern="$3"
+	[ -d "$dir" ] || return 0
+	find "$dir" -mindepth 2 -maxdepth 2 -type "$type" -name "$pattern" 2>/dev/null |
+		sed -e "s|^$dir/||" -e "s|/[^/]*$||" | sort -u
+}
+
+# Replace one key in a settings file; append it when it is missing
+# $1 file, $2 key, $3 value (already in the file's own quoting form)
+function set_key_in_file() {
+	file="$1"
+	key="$2"
+	value="$3"
+	# A value must not break the sed replacement: |, &, /, backslash and newline are refused
+	case "$value" in
+	*"|"* | *"&"* | *"\\"* | *"/"* | *$'\n'*)
+		echo "Unsupported characters in the chosen name."
+		return 1
+		;;
+	esac
+	[ -e "$file" ] || return 1
+	if grep -qF "${key}=" "$file"; then
+		sed -i "s|^${key}=.*|${key}=${value}|" "$file"
+	else
+		echo "${key}=${value}" >>"$file"
+	fi
+	return 0
+}
+
+# The value of one key in a settings file, empty when the file is missing
 function current_item_get() {
-	cig_input="$@"
+	local cig_input="${1:-}" file
 	CURRENTITEM=""
 	case $cig_input in
 	gtk2theme)
-		CURRENTITEM=$(cat $HOME/.gtkrc-2.0 | grep -Po 'gtk-theme-name="\K[^"]*')
+		file="$HOME/.gtkrc-2.0"
+		[ -f "$file" ] && CURRENTITEM=$(grep -Po 'gtk-theme-name="\K[^"]*' "$file")
 		echo "$CURRENTITEM"
 		;;
 	gtk3theme)
-		CURRENTITEM=$(cat $HOME/.config/gtk-3.0/settings.ini | grep -Po 'gtk-theme-name=\K.*')
+		file="$HOME/.config/gtk-3.0/settings.ini"
+		[ -f "$file" ] && CURRENTITEM=$(grep -Po 'gtk-theme-name=\K.*' "$file")
 		echo "$CURRENTITEM"
 		;;
 	icontheme)
-		CURRENTITEM=$(cat $HOME/.config/gtk-3.0/settings.ini | grep -Po 'gtk-icon-theme-name=\K.*')
+		file="$HOME/.config/gtk-3.0/settings.ini"
+		[ -f "$file" ] && CURRENTITEM=$(grep -Po 'gtk-icon-theme-name=\K.*' "$file")
 		echo "$CURRENTITEM"
 		;;
 	pointertheme)
-		CURRENTITEM=$(cat $HOME/.config/gtk-3.0/settings.ini | grep -Po 'gtk-cursor-theme-name=\K.*')
+		file="$HOME/.config/gtk-3.0/settings.ini"
+		[ -f "$file" ] && CURRENTITEM=$(grep -Po 'gtk-cursor-theme-name=\K.*' "$file")
 		echo "$CURRENTITEM"
 		;;
 	gtkfontsize)
-		CURRENTITEM=$(cat $HOME/.config/gtk-3.0/settings.ini | grep -Po 'gtk-font-name=\K.*' | grep -Po '\t*\s*\K[0-9]{1,2}')
+		file="$HOME/.config/gtk-3.0/settings.ini"
+		# The size is the last number of gtk-font-name=<family> <size>
+		[ -f "$file" ] && CURRENTITEM=$(grep -Po 'gtk-font-name=\K.*' "$file" | grep -oE '[0-9]+$' | head -1)
 		echo "$CURRENTITEM"
 		;;
 	gtkfontname)
-		CURRENTITEM=$(cat $HOME/.config/gtk-3.0/settings.ini | grep -Po 'gtk-font-name=\K.*' | grep -Po '.*[^0-9]{1,2}' | sed 's/[[:blank:]]*$//')
+		file="$HOME/.config/gtk-3.0/settings.ini"
+		[ -f "$file" ] && CURRENTITEM=$(grep -Po 'gtk-font-name=\K.*' "$file" | grep -Po '.*[^0-9]{1,2}' | sed 's/[[:blank:]]*$//')
 		echo "$CURRENTITEM"
 		;;
 	esac
 	return 0
 }
 
+# Back one file up and write one key into it; both results count
+function apply_key() { # <file> <key> <value>
+	cp "$1" "$1.bak" && set_key_in_file "$1" "$2" "$3"
+}
+
 function set_gtk2_theme() {
-	new_theme="$@"
-	cp $HOME/.gtkrc-2.0 $HOME/.gtkrc-2.0.bak && sed -i "s/$(grep "gtk-theme-name" $HOME/.gtkrc-2.0)/gtk-theme-name=\"$new_theme\"/g" $HOME/.gtkrc-2.0
+	new_theme="$1"
+	ensure_gtk_files
+	apply_key "$HOME/.gtkrc-2.0" gtk-theme-name "\"$new_theme\""
 	STATUSVAR=$?
 	return $STATUSVAR
 }
@@ -152,37 +232,43 @@ function choose_gtk2_theme() {
 	CANCELSTATUS=0
 	SELECTEDITEM=""
 	# Gather the results in an array.
-	gtk2_themes=($(find /usr/share/themes -type d -name "gtk-2.0" | awk -F'/' '{print $5}') "cancel")
+	themes=()
+	while IFS= read -r name; do
+		[ -n "$name" ] && themes+=("$name")
+	done < <(collect_names "$THEMES_DIR" d "gtk-2.0")
+	themes+=("cancel")
 
-	select pick in "${gtk2_themes[@]}"; do
+	select pick in "${themes[@]}"; do
 		case $pick in
-		cancel)
-			CANCELSTATUS=1
-			break
-			;;
-		*)
-			picks+=("$pick")
-			break
-			;;
-		esac
+			cancel)
+				# A cancel is not a success
+				CANCELSTATUS=1
+				STATUSVAR=1
+				break
+				;;
+			"")
+				# ENTER re-shows the list
+				continue
+				;;
+			*)
+				SELECTEDITEM="$pick"
+				printf "$SETTINGGTK2THEMEMSG" "$SELECTEDITEM"
+				set_gtk2_theme "$SELECTEDITEM"
+				break
+				;;
+			esac
 	done
 
 	if [ $CANCELSTATUS -eq 1 ]; then
 		echo ""
-	else
-		if [[ $picks ]]; then
-			printf "$SETTINGGTK2THEMEMSG" "${picks[*]}"
-			SELECTEDITEM="${picks[@]}"
-			set_gtk2_theme $SELECTEDITEM
-			picks=()
-		fi
 	fi
 	return $STATUSVAR
 }
 
 function set_gtk3_theme() {
-	new_theme="$@"
-	cp $HOME/.config/gtk-3.0/settings.ini $HOME/.config/gtk-3.0/settings.ini.bak && sed -i "s/$(grep "gtk-theme-name" $HOME/.config/gtk-3.0/settings.ini)/gtk-theme-name=$new_theme/g" $HOME/.config/gtk-3.0/settings.ini
+	new_theme="$1"
+	ensure_gtk_files
+	apply_key "$HOME/.config/gtk-3.0/settings.ini" gtk-theme-name "$new_theme"
 	STATUSVAR=$?
 	return $STATUSVAR
 }
@@ -194,39 +280,45 @@ function choose_gtk3_theme() {
 	CANCELSTATUS=0
 	SELECTEDITEM=""
 	# Gather the results in an array.
-	gtk3_themes=($(find /usr/share/themes -type d -name "gtk-3.0" | awk -F'/' '{print $5}') "cancel")
+	themes=()
+	while IFS= read -r name; do
+		[ -n "$name" ] && themes+=("$name")
+	done < <(collect_names "$THEMES_DIR" d "gtk-3.0")
+	themes+=("cancel")
 
-	select pick in "${gtk3_themes[@]}"; do
+	select pick in "${themes[@]}"; do
 		case $pick in
-		cancel)
-			CANCELSTATUS=1
-			break
-			;;
-		*)
-			picks+=("$pick")
-			break
-			;;
-		esac
+			cancel)
+				# A cancel is not a success
+				CANCELSTATUS=1
+				STATUSVAR=1
+				break
+				;;
+			"")
+				# ENTER re-shows the list
+				continue
+				;;
+			*)
+				SELECTEDITEM="$pick"
+				printf "$SETTINGGTK3THEMEMSG" "$SELECTEDITEM"
+				set_gtk3_theme "$SELECTEDITEM"
+				break
+				;;
+			esac
 	done
 
 	if [ $CANCELSTATUS -eq 1 ]; then
 		echo ""
-	else
-		if [[ $picks ]]; then
-			printf "$SETTINGGTK3THEMEMSG" "${picks[*]}"
-			SELECTEDITEM="${picks[@]}"
-			set_gtk3_theme $SELECTEDITEM
-			picks=()
-		fi
 	fi
 	return $STATUSVAR
 }
 
 function set_icon_theme() {
-	new_theme="$@"
-	cp $HOME/.config/gtk-3.0/settings.ini $HOME/.config/gtk-3.0/settings.ini.bak && sed -i "s/$(grep "gtk-icon-theme-name" $HOME/.config/gtk-3.0/settings.ini)/gtk-icon-theme-name=$new_theme/g" $HOME/.config/gtk-3.0/settings.ini
-	cp $HOME/.gtkrc-2.0 $HOME/.gtkrc-2.0.bak && sed -i "s/$(grep "gtk-icon-theme-name" $HOME/.gtkrc-2.0)/gtk-icon-theme-name=\"$new_theme\"/g" $HOME/.gtkrc-2.0
-	STATUSVAR=$?
+	new_theme="$1"
+	ensure_gtk_files
+	STATUSVAR=0
+	apply_key "$HOME/.config/gtk-3.0/settings.ini" gtk-icon-theme-name "$new_theme" || STATUSVAR=1
+	apply_key "$HOME/.gtkrc-2.0" gtk-icon-theme-name "\"$new_theme\"" || STATUSVAR=1
 	return $STATUSVAR
 }
 
@@ -237,40 +329,46 @@ function choose_icon_theme() {
 	CANCELSTATUS=0
 	SELECTEDITEM=""
 	# Gather the results in an array.
-	icon_themes=($(find /usr/share/icons -type f -name "index.theme" | awk -F'/' '{print $5}') "cancel")
+	themes=()
+	while IFS= read -r name; do
+		[ -n "$name" ] && themes+=("$name")
+	done < <(collect_names "$ICONS_DIR" f "index.theme")
+	themes+=("cancel")
 
-	select pick in "${icon_themes[@]}"; do
+	select pick in "${themes[@]}"; do
 		case $pick in
-		cancel)
-			CANCELSTATUS=1
-			break
-			;;
-		*)
-			picks+=("$pick")
-			break
-			;;
-		esac
+			cancel)
+				# A cancel is not a success
+				CANCELSTATUS=1
+				STATUSVAR=1
+				break
+				;;
+			"")
+				# ENTER re-shows the list
+				continue
+				;;
+			*)
+				SELECTEDITEM="$pick"
+				printf "$SETTINGICONTHEMEMSG" "$SELECTEDITEM"
+				set_icon_theme "$SELECTEDITEM"
+				break
+				;;
+			esac
 	done
 
 	if [ $CANCELSTATUS -eq 1 ]; then
 		echo ""
-	else
-		if [[ $picks ]]; then
-			printf "$SETTINGICONTHEMEMSG" "${picks[*]}"
-			SELECTEDITEM="${picks[@]}"
-			set_icon_theme $SELECTEDITEM
-			picks=()
-		fi
 	fi
 	return $STATUSVAR
 }
 
 function set_pointer_theme() {
-	new_theme="$@"
-	cp $HOME/.icons/default/index.theme $HOME/.icons/default/index.theme.bak && sed -i "s/$(grep "Inherits" $HOME/.icons/default/index.theme)/Inherits=$new_theme/g" $HOME/.icons/default/index.theme
-	cp $HOME/.config/gtk-3.0/settings.ini $HOME/.config/gtk-3.0/settings.ini.bak && sed -i "s/$(grep "gtk-cursor-theme-name" $HOME/.config/gtk-3.0/settings.ini)/gtk-cursor-theme-name=$new_theme/g" $HOME/.config/gtk-3.0/settings.ini
-	cp $HOME/.gtkrc-2.0 $HOME/.gtkrc-2.0.bak && sed -i "s/$(grep "gtk-cursor-theme-name" $HOME/.gtkrc-2.0)/gtk-cursor-theme-name=\"$new_theme\"/g" $HOME/.gtkrc-2.0
-	STATUSVAR=$?
+	new_theme="$1"
+	ensure_gtk_files
+	STATUSVAR=0
+	apply_key "$HOME/.icons/default/index.theme" Inherits "$new_theme" || STATUSVAR=1
+	apply_key "$HOME/.config/gtk-3.0/settings.ini" gtk-cursor-theme-name "$new_theme" || STATUSVAR=1
+	apply_key "$HOME/.gtkrc-2.0" gtk-cursor-theme-name "\"$new_theme\"" || STATUSVAR=1
 	return $STATUSVAR
 }
 
@@ -281,32 +379,48 @@ function choose_pointer_theme() {
 	CANCELSTATUS=0
 	SELECTEDITEM=""
 	# Gather the results in an array.
-	pointer_themes=($(find /usr/share/icons -type d -name "cursors" | awk -F'/' '{print $5}' | sed 's/-Cursor//g') "cancel")
+	themes=()
+	while IFS= read -r name; do
+		# The cursor directory name goes into the config unchanged
+		[ -n "$name" ] && themes+=("$name")
+	done < <(collect_names "$ICONS_DIR" d "cursors")
+	themes+=("cancel")
 
-	select pick in "${pointer_themes[@]}"; do
+	select pick in "${themes[@]}"; do
 		case $pick in
-		cancel)
-			CANCELSTATUS=1
-			break
-			;;
-		*)
-			picks+=("$pick")
-			break
-			;;
-		esac
+			cancel)
+				# A cancel is not a success
+				CANCELSTATUS=1
+				STATUSVAR=1
+				break
+				;;
+			"")
+				# ENTER re-shows the list
+				continue
+				;;
+			*)
+				SELECTEDITEM="$pick"
+				printf "$SETTINGPOINTERTHMSG" "$SELECTEDITEM"
+				set_pointer_theme "$SELECTEDITEM"
+				break
+				;;
+			esac
 	done
 
 	if [ $CANCELSTATUS -eq 1 ]; then
 		echo ""
-	else
-		if [[ $picks ]]; then
-			printf "$SETTINGPOINTERTHMSG" "${picks[*]}"
-			SELECTEDITEM="${picks[@]}"
-			set_pointer_theme $SELECTEDITEM
-			picks=()
-		fi
 	fi
 	return $STATUSVAR
+}
+
+function read_number() {
+	# Turn a digit string into a number, empty or junk gives 0
+	local raw="${1:-0}"
+	if [[ $raw =~ ^[0-9]+$ ]]; then
+		number=$raw
+	else
+		number=0
+	fi
 }
 
 function numberinputprocedure() {
@@ -323,22 +437,34 @@ function numberinputprocedure() {
 	# user selects size in range of these items.
 	CURRENTITEM=$(current_item_get "gtkfontsize")
 	fccatmsggrep=""
+
 	fccatmsggrep=$(fc-cat -r 2>/dev/null | grep "\"$font_family" | grep -o "pixelsize=[0-9][0-9]*" | grep -o "[0-9][0-9]*")
 	if [ "$fccatmsggrep" != "" ]; then
 		numberstring=$(echo "$fccatmsggrep" | sort -n | uniq | fzf -e --reverse --prompt="< $SELECTFONTSIZEMSG$CURRENTPREFIXMSG$CURRENTITEM$CURRENTSUFFIXMSG >")
 		if [ "$numberstring" == "" ]; then
 			number=0
 			return 1
-		else
-			number=$(expr $numberstring + 0)
-			return 0
 		fi
+		read_number "$numberstring"
+		# The chosen pixelsize has to be inside the font-size range too
+		if ! checkfontsize "$number"; then
+			echo ""
+			echo -e "$ERRORMSG$FONTSIZEERRMSG"
+			pressanykeyrequest
+			return 1
+		fi
+		return 0
 	else
 		echo -e "$INPUTFONTSIZEMSG$CURRENTPREFIXMSG$CURRENTITEM$CURRENTSUFFIXMSG"
 		manualnumberinput
-		checkfontsize $number
 		STATUSVAR=$?
 		if [ $STATUSVAR -eq 1 ]; then
+			echo ""
+			echo -e "$ERRORMSG$FONTSIZEERRMSG"
+			pressanykeyrequest
+			return 1
+		fi
+		if ! checkfontsize "$number"; then
 			echo ""
 			echo -e "$ERRORMSG$FONTSIZEERRMSG"
 			pressanykeyrequest
@@ -350,46 +476,59 @@ function numberinputprocedure() {
 
 function manualnumberinput() {
 	while true; do
-		read -s -n 1 schar
+		if ! read -s -n 1 schar; then
+			echo ""
+			number=0
+			return 1
+		fi
 		case $schar in
-		1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 0)
-			numberstring+=$schar
-			echo -n "$schar"
-			;;
-		$'\000') #Enter
-			break
-			;;
-		$'\177') #Backspace
-			numberstring="${numberstring%?}"
-			echo -n -e "\b"
-			echo -n " "
-			echo -n -e "\b"
-			;;
-		$'\e') #Escape
-			numberstring="0"
-			break
-			;;
+			1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 0)
+				numberstring+=$schar
+				echo -n "$schar"
+				;;
+			"") # Enter: read -n 1 returns an empty value
+				# Drop the ENTER of the menu key, nothing was typed yet
+				if [ -z "$numberstring" ]; then
+					continue
+				fi
+				break
+				;;
+			$'\177') # Backspace
+				numberstring="${numberstring%?}"
+				echo -n -e "\b"
+				echo -n " "
+				echo -n -e "\b"
+				;;
+			$'\e') # Escape
+				numberstring="0"
+				break
+				;;
 		esac
 	done
-	number=$(expr $numberstring + 0)
+	# read_number gives a defined default for a non-digit input
+	read_number "${numberstring:-0}"
 	return 0
 }
 
 function checkfontsize() {
-	value="$@"
-	if [ $value -lt $MINFONTSIZE ] || [ $value -gt $MAXFONTSIZE ]; then
+	local value="${1:-0}"
+	if ! [[ $value =~ ^[0-9]+$ ]]; then
+		return 1
+	fi
+	if [ "$value" -lt "$MINFONTSIZE" ] || [ "$value" -gt "$MAXFONTSIZE" ]; then
 		return 1
 	else
 		return 0
 	fi
-
 }
 
 function set_font() {
-	new_theme="$@"
-	cp $HOME/.config/gtk-3.0/settings.ini $HOME/.config/gtk-3.0/settings.ini.bak && sed -i "s/$(grep "gtk-font-name" $HOME/.config/gtk-3.0/settings.ini)/gtk-font-name=$new_theme/g" $HOME/.config/gtk-3.0/settings.ini
-	cp $HOME/.gtkrc-2.0 $HOME/.gtkrc-2.0.bak && sed -i "s/$(grep "gtk-font-name" $HOME/.gtkrc-2.0)/gtk-font-name=\"$new_theme\"/g" $HOME/.gtkrc-2.0
-	STATUSVAR=$?
+	new_font="$1"
+	new_size="$2"
+	ensure_gtk_files
+	STATUSVAR=0
+	apply_key "$HOME/.config/gtk-3.0/settings.ini" gtk-font-name "$new_font $new_size" || STATUSVAR=1
+	apply_key "$HOME/.gtkrc-2.0" gtk-font-name "\"$new_font $new_size\"" || STATUSVAR=1
 	return $STATUSVAR
 }
 
@@ -407,7 +546,7 @@ function choose_font() {
 			return $STATUSVAR
 		else
 			font_size=$number
-			set_font $new_font $font_size
+			set_font "$new_font" "$font_size"
 			return $STATUSVAR
 		fi
 	fi
@@ -416,23 +555,38 @@ function choose_font() {
 }
 
 function toggle_dark_theme() {
-	grep -q "gtk-application-prefer-dark-theme=" $HOME/.config/gtk-3.0/settings.ini || echo "gtk-application-prefer-dark-theme=1" >>$HOME/.config/gtk-3.0/settings.ini
-	STATUSVAR=$?
-	case $(awk -F= '/gtk-application-prefer-dark-theme/{print $2}' $HOME/.config/gtk-3.0/settings.ini) in
+	ini="$HOME/.config/gtk-3.0/settings.ini"
+	ensure_gtk_files
+	if ! grep -q "^gtk-application-prefer-dark-theme=" "$ini"; then
+		# first use: enable the dark theme instead of adding a value and flipping it again
+		apply_key "$ini" gtk-application-prefer-dark-theme 1
+		STATUSVAR=$?
+		return $STATUSVAR
+	fi
+	# A failed backup must not be followed by an edit
+	cp "$ini" "$ini.bak" || {
+		echo "Backup of the settings file failed, nothing was changed."
+		STATUSVAR=1
+		return 1
+	}
+	case $(awk -F= '/^gtk-application-prefer-dark-theme/{print $2}' "$ini") in
 	true)
-		sed -i "s/gtk-application-prefer-dark-theme=true/gtk-application-prefer-dark-theme=false/g" $HOME/.config/gtk-3.0/settings.ini
+		sed -i "s/^gtk-application-prefer-dark-theme=true/gtk-application-prefer-dark-theme=false/" "$ini"
 		;;
 	false)
-		sed -i "s/gtk-application-prefer-dark-theme=false/gtk-application-prefer-dark-theme=true/g" $HOME/.config/gtk-3.0/settings.ini
+		sed -i "s/^gtk-application-prefer-dark-theme=false/gtk-application-prefer-dark-theme=true/" "$ini"
 		;;
 	1)
-		sed -i "s/gtk-application-prefer-dark-theme=1/gtk-application-prefer-dark-theme=0/g" $HOME/.config/gtk-3.0/settings.ini
+		sed -i "s/^gtk-application-prefer-dark-theme=1/gtk-application-prefer-dark-theme=0/" "$ini"
 		;;
 	0)
-		sed -i "s/gtk-application-prefer-dark-theme=0/gtk-application-prefer-dark-theme=1/g" $HOME/.config/gtk-3.0/settings.ini
+		sed -i "s/^gtk-application-prefer-dark-theme=0/gtk-application-prefer-dark-theme=1/" "$ini"
+		;;
+	*)
+		apply_key "$ini" gtk-application-prefer-dark-theme 1
 		;;
 	esac
-	STATUSVAR+=$?
+	STATUSVAR=$?
 	return $STATUSVAR
 }
 
@@ -470,7 +624,18 @@ function main() {
 		echo -e "  Enter marked number or letter   -    $BG 0 $NC $E0 "
 
 		# save entered number/letter in variable "choice"
-		read -r -n 1 -e choice
+		read -r -n 1 -e choice || exit 0
+		[ -n "$choice" ] && drain_enter
+		if [ -z "$choice" ]; then
+			# An empty answer is ENTER: redraw the menu
+			if [ -t 0 ]; then
+				continue
+			fi
+			EMPTY_RUNS=$((${EMPTY_RUNS:-0} + 1))
+			[ "$EMPTY_RUNS" -lt 3 ] || exit 0
+			continue
+		fi
+		EMPTY_RUNS=0
 
 		# test, whether "choice" fits any of the following numbers or letters
 		case "$choice" in
@@ -536,17 +701,20 @@ function main() {
 			;;
 		7)
 			echo
-			$TEXTEDITOR $HOME/.gtkrc-2.0
+			# The edit entries open the file the GTK settings really live in
+			ensure_gtk_files
+			run_editor "$HOME/.gtkrc-2.0"
 			echo ""
 			;;
 		8)
 			echo
-			$TEXTEDITOR $HOME/.config/gtk-3.0/settings.ini
+			ensure_gtk_files
+			run_editor "$HOME/.config/gtk-3.0/settings.ini"
 			echo ""
 			;;
 		9)
 			echo
-			$TEXTEDITOR $HOME/.Xresources
+			run_editor "$HOME/.Xresources"
 			echo ""
 			;;
 		0 | Q | q)

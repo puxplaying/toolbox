@@ -7,16 +7,38 @@ NC='\e[0m' # No color
 BG='\e[7m' # Highlighting Background color
 TC='\e[1m' # Highlighting Text color
 
+# BMENU_PACMAN_LOG overrides the pacman log path
+LOGFILE=${BMENU_PACMAN_LOG:-/var/log/pacman.log}
+
+# The preview window depends on the terminal width
+function preview_window_arg() {
+    local cols
+    cols=$(tput cols 2>/dev/null) || cols=""
+    [[ $cols =~ ^[0-9]+$ ]] || cols=80
+    if [ "$cols" -ge 125 ]; then
+        echo "--preview-window=right:55%:wrap"
+    else
+        echo "--preview-window=bottom:60%:wrap"
+    fi
+}
+
+# Drop an ENTER left in the input buffer by a menu key
+function drain_enter() {
+    local _rest
+    read -r -n 1 -t 0.2 _rest || true
+}
+
 # System Diagnosis Menu
+
 function system_diagnosis_ui() {
-    
+
     # Define Menu entries which will be run with the echo command
     E0="\e[1mQ\e[0muit"
     E1="\e[1mP\e[0macman Log Search"
     E2="\e[1mI\e[0mnstalled Packages"
     E3="\e[1mZ\e[0msh History Search"
     E4="\e[1mB\e[0mash History Search"
-    E5="\e[1mJ\e[0mournal Error Search"
+    E5="\e[1mJ\e[0mournal Log Search"
     E6="\e[1mD\e[0mmesg Search"
     E7="\e[1mG\e[0mraphics Log Search"
     E8="Man Page \e[1mS\e[0mearch"
@@ -44,7 +66,7 @@ function system_diagnosis_ui() {
         echo -e " $TC|$NC--------------------------------$TC|$NC-------------------------------$TC|$NC"
         echo -e " $TC|$NC    $BG 3 $NC $E3      $TC|$NC    $BG 4 $NC $E4    $TC|$NC"
         echo -e " $TC|$NC--------------------------------$TC|$NC-------------------------------$TC|$NC"
-        echo -e " $TC|$NC    $BG 5 $NC $E5    $TC|$NC    $BG 6 $NC $E6           $TC|$NC"
+        echo -e " $TC|$NC    $BG 5 $NC $E5      $TC|$NC    $BG 6 $NC $E6           $TC|$NC"
         echo -e " $TC|$NC--------------------------------$TC|$NC-------------------------------$TC|$NC"
         echo -e " $TC|$NC    $BG 7 $NC $E7 $NC    $TC|$NC    $BG 8 $NC $E8        $TC|$NC"
         echo -e " $TC|$NC--------------------------------$TC|$NC-------------------------------$TC|$NC"
@@ -54,14 +76,30 @@ function system_diagnosis_ui() {
         echo -e "  Enter marked number or letter   -    $BG 0 $NC $E0 "
 
         # save entered number/letter in variable "choice"
-        read -r -n 1 -e choice
+        read -r -n 1 -e choice || exit 0
+        [ -n "$choice" ] && drain_enter
+        if [ -z "$choice" ]; then
+            # An empty answer is ENTER: redraw the menu
+            if [ -t 0 ]; then
+                continue
+            fi
+            EMPTY_RUNS=$((${EMPTY_RUNS:-0} + 1))
+            [ "$EMPTY_RUNS" -lt 3 ] || exit 0
+            continue
+        fi
+        EMPTY_RUNS=0
 
         # test, whether "choice" fits any of the following numbers or letters
         case "$choice" in
 
         1 | p | P)
             printf '\33[H\33[2J'
-            cat /var/log/pacman.log | fzf -e +s --tac --multi --reverse --info=inline --prompt="Enter string > " --header="TAB key to (un)select. ENTER to view selection. ESC to quit. "
+            # A missing log file is refused before fzf runs
+            if [ -r "$LOGFILE" ]; then
+                cat "$LOGFILE" | fzf -e +s --tac --multi --reverse --info=inline --prompt="Enter string > " --header="TAB key to (un)select. ENTER to view selection. ESC to quit. "
+            else
+                echo "No readable $LOGFILE here. This system has no pacman log (or pacman logs to the journal)."
+            fi
             echo
             echo -e " $RED Displaying Pacman Log. To return to System Diagnosis press ENTER $NC"
             # wait for input, e.g. by pressing ENTER:
@@ -69,7 +107,7 @@ function system_diagnosis_ui() {
             ;;
         2 | i | I)
             printf '\33[H\33[2J'
-            pacman -Qq | fzf -i --multi --reverse --info=inline --prompt="Enter string > " --header="TAB key to (un)select. ENTER to view selection. ESC to quit. " --preview ' pacman -Qi {} ' --no-unicode "$(if (($(tput cols) >= 125)); then echo "--preview-window=right:55%:wrap"; else echo "--preview-window=bottom:60%:wrap"; fi)"
+            pacman -Qq | fzf -i --multi --reverse --info=inline --prompt="Enter string > " --header="TAB key to (un)select. ENTER to view selection. ESC to quit. " --preview ' pacman -Qi {} ' --no-unicode "$(preview_window_arg)"
             echo
             echo -e " $RED Displaying Installed Packages. To return to System Diagnosis press ENTER $NC"
             # wait for input, e.g. by pressing ENTER:
@@ -77,17 +115,26 @@ function system_diagnosis_ui() {
             ;;
         3 | Z | z)
             printf '\33[H\33[2J'
-            if [[ -f $HOME/.zhistory ]]; then
-                cat "$HOME"/.zhistory | fzf -e +s --tac --reverse --multi --info=inline --prompt="Enter string > " --header="TAB key to (un)select. ENTER to view selection. ESC to quit. "
+            # Plain zsh uses ~/.zsh_history, Manjaro's config ~/.zhistory
+            if [ -e "$HOME/.zsh_history" ]; then
+                histfile="$HOME/.zsh_history"
+            elif [ -e "$HOME/.zhistory" ]; then
+                histfile="$HOME/.zhistory"
             else
-                echo ".zhistory not found"
+                histfile=""
+            fi
+            if [ -n "$histfile" ]; then
+                cat "$histfile" | fzf -e +s --tac --reverse --multi --info=inline --prompt="Enter string > " --header="TAB key to (un)select. ENTER to view selection. ESC to quit. "
+                echo "(file: $histfile)"
+            else
+                echo "No zsh history file found (neither ~/.zsh_history nor ~/.zhistory)."
             fi
             echo
             echo -e " $RED Displaying Zsh History. To return to System Diagnosis press ENTER $NC"
             # wait for input, e.g. by pressing ENTER:
             read -r
             ;;
-        4 | F | f)
+        4 | B | b)
             printf '\33[H\33[2J'
             if [[ -f $HOME/.bash_history ]]; then
                 cat "$HOME"/.bash_history | fzf -e +s --tac --reverse --multi --info=inline --prompt="Enter string > " --header="TAB key to (un)select. ENTER to view selection. ESC to quit. "
@@ -101,17 +148,23 @@ function system_diagnosis_ui() {
             ;;
         5 | J | j)
             printf '\33[H\33[2J'
-            journalctl -p 3 -xb | fzf -e +s --tac --reverse --multi --info=inline --prompt="Enter string > " --header="TAB key to (un)select. ENTER to view selection. ESC to quit. "
+            journalctl --since=today | fzf -e +s --tac --reverse --multi --info=inline --prompt="Enter string > " --header="TAB key to (un)select. ENTER to view selection. ESC to quit. "
             echo
-            echo -e " $RED Displaying Journal Errors. To return to System Diagnosis press ENTER $NC"
+            echo -e " $RED Displaying Journal Log. To return to System Diagnosis press ENTER $NC"
             # wait for input, e.g. by pressing ENTER:
             read -r
             ;;
         6 | D | d)
             printf '\33[H\33[2J'
-            sudo dmesg | less | tee "$HOME"/.dmesg.txt
-            cat .dmesg.txt | fzf -e +s --tac --reverse --multi --info=inline --prompt="Enter string > " --header="TAB key to (un)select. ENTER to view selection. ESC to quit. "
-            rm -rf "$HOME"/.dmesg.txt
+            # tee, because `sudo cmd > file` runs the redirect in the user shell
+            # A private scratch file, so no file the user owns is replaced and removed
+            DMESGF=$(mktemp "${TMPDIR:-/tmp}/toolbox-dmesg.XXXXXX") || {
+                echo "No temporary file could be created, so nothing was shown."
+                continue
+            }
+            sudo dmesg | tee "$DMESGF" >/dev/null
+            cat "$DMESGF" | fzf -e +s --tac --reverse --multi --info=inline --prompt="Enter string > " --header="TAB key to (un)select. ENTER to view selection. ESC to quit. "
+            rm -f "$DMESGF"
             echo
             echo -e " $RED Displaying Dmesg. To return to System Diagnosis press ENTER $NC"
             # wait for input, e.g. by pressing ENTER:
@@ -124,6 +177,9 @@ function system_diagnosis_ui() {
             else
                 if [[ -f $HOME/.local/share/xorg/Xorg.0.log ]]; then
                     cat "$HOME"/.local/share/xorg/Xorg.0.log | fzf -e +s --tac --reverse --multi --info=inline --prompt="Enter string > " --header="TAB key to (un)select. ENTER to view selection. ESC to quit. "
+                else
+                    echo "No graphics log found (/var/log/Xorg.0.log or ~/.local/share/xorg/Xorg.0.log)."
+                    echo "This system does not run X, or no X server has started yet."
                 fi
             fi
             echo
@@ -133,7 +189,13 @@ function system_diagnosis_ui() {
             ;;
         8 | S | s)
             printf '\33[H\33[2J'
-            pacman -Qq | fzf -i --reverse --info=inline --prompt="Enter string > " --header="Press Shift + Up & Down Keys to scroll. ESC to quit. " --preview ' man {} ' --no-unicode "$(if (($(tput cols) >= 125)); then echo "--preview-window=right:55%:wrap"; else echo "--preview-window=bottom:60%:wrap"; fi)"
+            # The preview needs `man`
+            if ! command -v man >/dev/null 2>&1; then
+                echo "No man page viewer installed (package man-db). Nothing to preview."
+                echo "Install it with: sudo pacman -Syu man-db"
+            else
+                pacman -Qq | fzf -i --reverse --info=inline --prompt="Enter string > " --header="Press Shift + Up & Down Keys to scroll. ESC to quit. " --preview ' man {} ' --no-unicode "$(preview_window_arg)"
+            fi
             ;;
         9 | L | l)
             printf '\33[H\33[2J'
