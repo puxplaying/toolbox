@@ -4,7 +4,7 @@
 # Contributor: konung-yaropolk <https://github.com/konung-yaropolk>
 
 pkgname=bmenu
-pkgver=0.26
+pkgver=0.27
 pkgrel=1
 pkgdesc="Bash scripts providing a collection of terminal applications in a simple UI"
 arch=('any')
@@ -62,7 +62,7 @@ optdepends=(
   'netctl: wifi-menu network UI in System & Settings entry 2'
 )
 source=("$pkgname-$pkgver.tar.gz::$url/archive/$pkgver.tar.gz")
-sha256sums=('c952483cf855ca305abc94153885b0cf6670ce626d78c00c5872b390c48577bb')
+sha256sums=('32dbb2f16fb151580d37e754b9a0ec237bd5c3fcbebfae145d68e65f80885995')
 
 prepare() {
   cd "toolbox-$pkgver"
@@ -78,4 +78,3 @@ package () {
   install -Dm644 toolbox.desktop -t "$pkgdir/usr/share/applications/"
   install -Dm644 toolbox.png -t "$pkgdir/usr/share/pixmaps/"
 }
-
